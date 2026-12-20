@@ -1,0 +1,38 @@
+[package]
+name = "paperforge-embed"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+description = "Blazing-fast, single-binary Rust hybrid retrieval, embedding, and reranking engine for PaperForge"
+license = "Apache-2.0"
+repository = "https://github.com/LLLin000/PaperForge-embed"
+keywords = ["paperforge", "embedding", "retrieval", "hybrid-search", "model2vec"]
+categories = ["command-line-utilities", "science", "text-processing"]
+
+[lib]
+name = "paperforge_embed"
+path = "src/lib.rs"
+
+[[bin]]
+name = "paperforge-embed"
+path = "src/main.rs"
+
+[features]
+default = []
+# Optional seam for future ONNX Runtime cross-encoder / GTE bi-encoder support.
+onnx = []
+
+[dependencies]
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+hex = "0.4"
+ureq = { version = "2.12", default-features = false, features = ["json", "tls"] }
+thiserror = "2"
+rayon = "1.10"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
