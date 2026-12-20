@@ -8,16 +8,17 @@ use std::time::Instant;
 use serde_json::json;
 
 use crate::error::{EmbedError, EmbedResult};
-use crate::models::{list_model_profiles, resolve_models_dir, run_doctor, LOCAL_FAST_MODEL_ID};
+use crate::models::{list_model_profiles_for, resolve_model_leaf_dir, run_doctor_for};
 use crate::protocol::{
     new_job_id, spawn_cancel_watcher, Artifact, ProgressEmitter, RunResult, ToolCapability,
     EXIT_CANCELLED, EXIT_ERROR, EXIT_OK, PROTOCOL_VERSION, TOOL_NAME, TOOL_VERSION,
 };
 use crate::providers::hash::DeterministicHashProvider;
-use crate::providers::model2vec::Model2VecProvider;
+use crate::providers::model2vec::{Model2VecProvider, OnDemandModel2VecProvider};
 use crate::providers::openai::{OpenAiCompatibleProvider, OpenAiConfig};
 use crate::providers::EmbeddingProvider;
 use crate::reranker::{CrossSignalReranker, Reranker};
+use crate::serve::{run_serve_stdio, ServeDefaults};
 use crate::store::{IndexStore, SearchMode, SearchQuery};
 use crate::units::RetrievalUnit;
 
@@ -44,6 +45,7 @@ struct CliArgs {
     progress: bool,
     cancel_stdin: bool,
     no_hash: bool,
+    stdio: bool,
     job_id: Option<String>,
 }
 
@@ -128,6 +130,7 @@ fn parse_args(raw: &[String]) -> EmbedResult<CliArgs> {
             "--progress" => out.progress = true,
             "--cancel-stdin" => out.cancel_stdin = true,
             "--no-hash" => out.no_hash = true,
+            "--stdio" => out.stdio = true,
             "--help" | "-h" => {
                 out.command = "help".to_string();
                 return Ok(out);
@@ -146,7 +149,20 @@ fn parse_args(raw: &[String]) -> EmbedResult<CliArgs> {
     Ok(out)
 }
 
-fn build_provider(
+pub(crate) fn clean_abs_path(path: &Path) -> String {
+    let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let s = abs.to_string_lossy().to_string();
+    #[cfg(windows)]
+    {
+        s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+    }
+    #[cfg(not(windows))]
+    {
+        s
+    }
+}
+
+pub(crate) fn build_provider(
     name: &str,
     model_dir: Option<&Path>,
     model_name: Option<&str>,
@@ -154,22 +170,33 @@ fn build_provider(
     dim: Option<usize>,
     batch_size: usize,
 ) -> EmbedResult<Box<dyn EmbeddingProvider>> {
+    build_provider_impl(
+        name, model_dir, model_name, base_url, dim, batch_size, false,
+    )
+}
+
+fn build_provider_impl(
+    name: &str,
+    model_dir: Option<&Path>,
+    model_name: Option<&str>,
+    base_url: Option<&str>,
+    dim: Option<usize>,
+    batch_size: usize,
+    on_demand: bool,
+) -> EmbedResult<Box<dyn EmbeddingProvider>> {
     match name.trim().to_ascii_lowercase().as_str() {
         "hash" | "deterministic" => {
             Ok(Box::new(DeterministicHashProvider::new(dim.unwrap_or(256))))
         }
         "model2vec" | "m2v" | "potion" => {
-            let dir = model_dir
-                .map(PathBuf::from)
-                .or_else(|| {
-                    std::env::var("PAPERFORGE_FAST_EMBED_DIR")
-                        .ok()
-                        .filter(|s| !s.trim().is_empty())
-                        .map(PathBuf::from)
-                })
-                .unwrap_or_else(|| resolve_models_dir().join(LOCAL_FAST_MODEL_ID));
-            let prov = Model2VecProvider::load(&dir, model_name, dim)?;
-            Ok(Box::new(prov))
+            let dir = resolve_model_leaf_dir(model_dir, model_name);
+            if on_demand {
+                let prov = OnDemandModel2VecProvider::open(&dir, model_name, dim)?;
+                Ok(Box::new(prov))
+            } else {
+                let prov = Model2VecProvider::load(&dir, model_name, dim)?;
+                Ok(Box::new(prov))
+            }
         }
         "openai" | "openai_compatible" | "http" => {
             let mut cfg = OpenAiConfig::default();
@@ -197,7 +224,7 @@ fn build_provider(
     }
 }
 
-fn read_units_jsonl(path: &Path) -> EmbedResult<Vec<RetrievalUnit>> {
+pub(crate) fn read_units_jsonl(path: &Path) -> EmbedResult<Vec<RetrievalUnit>> {
     if !path.is_file() {
         return Err(EmbedError::NotFound(format!(
             "Input JSONL file not found: {}",
@@ -236,7 +263,12 @@ fn print_help() {
          \x20 paperforge-embed models [--model-dir <dir>] [--no-hash] [--job-id <id>] [--json]\n\
          \x20 paperforge-embed index <input.jsonl> --db <path> [--provider model2vec|hash|openai] [--model-dir <dir>] [--model <name>] [--base-url <url>] [--dim <n>] [--batch-size <n>] [--job-id <id>] [--json] [--progress] [--cancel-stdin]\n\
          \x20 paperforge-embed search <query> --db <path> [--mode hybrid|bm25|vector] [--doc-id <id>] [--kind body|object] [--limit N] [--offset N] [--max-per-doc N] [--rewrite] [--rerank] [--provider model2vec|hash|openai] [--model-dir <dir>] [--model <name>] [--base-url <url>] [--dim <n>] [--batch-size <n>] [--job-id <id>] [--json]\n\
-         \x20 paperforge-embed relations <doc_id> --db <path> [--limit N] [--job-id <id>] [--json]"
+         \x20 paperforge-embed relations <doc_id> --db <path> [--limit N] [--job-id <id>] [--json]\n\
+         \x20 paperforge-embed serve --stdio [--db <path>] [--provider model2vec|hash|openai] [--model-dir <dir>] [--model <name>] [--base-url <url>] [--dim <n>] [--batch-size <n>]\n\
+         \n\
+         NOTE:\n\
+         \x20 --model-dir accepts either a parent cache root (e.g. ~/.paperforge/models)\n\
+         \x20 or a leaf model directory (containing model.pfm2v / model.safetensors / embeddings.fp16.npy / tokenizer.json)."
     );
 }
 
@@ -269,6 +301,7 @@ fn run_inner(args: &CliArgs, job_id: &str) -> EmbedResult<Option<RunResult>> {
                     "embed.index".to_string(),
                     "embed.search".to_string(),
                     "embed.relations".to_string(),
+                    "embed.serve".to_string(),
                 ],
                 available: true,
                 supports_progress: true,
@@ -289,8 +322,7 @@ fn run_inner(args: &CliArgs, job_id: &str) -> EmbedResult<Option<RunResult>> {
             Ok(None)
         }
         "doctor" => {
-            let models_dir = args.model_dir.clone().unwrap_or_else(resolve_models_dir);
-            let report = run_doctor(&models_dir);
+            let report = run_doctor_for(args.model_dir.as_deref());
             let dur_ms = start.elapsed().as_millis() as u64;
             if args.json {
                 Ok(Some(RunResult::ok(
@@ -313,8 +345,8 @@ fn run_inner(args: &CliArgs, job_id: &str) -> EmbedResult<Option<RunResult>> {
             }
         }
         "models" => {
-            let models_dir = args.model_dir.clone().unwrap_or_else(resolve_models_dir);
-            let profiles = list_model_profiles(&models_dir, !args.no_hash);
+            let (models_dir, profiles) =
+                list_model_profiles_for(args.model_dir.as_deref(), !args.no_hash);
             let dur_ms = start.elapsed().as_millis() as u64;
             if args.json {
                 Ok(Some(RunResult::ok(
@@ -365,19 +397,8 @@ fn run_inner(args: &CliArgs, job_id: &str) -> EmbedResult<Option<RunResult>> {
                 &progress,
             )?;
             let dur_ms = start.elapsed().as_millis() as u64;
-            let abs_db = std::fs::canonicalize(db_path).unwrap_or_else(|_| db_path.clone());
-            let clean_db_path = {
-                let s = abs_db.to_string_lossy().to_string();
-                #[cfg(windows)]
-                {
-                    s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
-                }
-                #[cfg(not(windows))]
-                {
-                    s
-                }
-            };
-            let db_bytes = std::fs::metadata(&abs_db).map(|m| m.len()).ok();
+            let clean_db_path = clean_abs_path(db_path);
+            let db_bytes = std::fs::metadata(db_path).map(|m| m.len()).ok();
             let artifacts = vec![Artifact {
                 role: "embed_index_db".to_string(),
                 path: clean_db_path,
@@ -452,13 +473,14 @@ fn run_inner(args: &CliArgs, job_id: &str) -> EmbedResult<Option<RunResult>> {
                     .get_meta("dimension")?
                     .and_then(|s| s.parse::<usize>().ok());
                 let eff_dim = args.dim.or(stored_dim);
-                match build_provider(
+                match build_provider_impl(
                     chosen,
                     args.model_dir.as_deref(),
                     args.model.as_deref(),
                     args.base_url.as_deref(),
                     eff_dim,
                     args.batch_size,
+                    true,
                 ) {
                     Ok(p) => Some(p),
                     Err(e) if mode == SearchMode::Hybrid && args.provider.is_none() => {
@@ -562,6 +584,26 @@ fn run_inner(args: &CliArgs, job_id: &str) -> EmbedResult<Option<RunResult>> {
                 }
                 Ok(None)
             }
+        }
+        "serve" => {
+            if !args.positional.is_empty() {
+                return Err(EmbedError::InvalidInput(format!(
+                    "Unexpected positional argument '{}' for `serve`",
+                    args.positional[0]
+                )));
+            }
+            let _ = args.stdio;
+            let defaults = ServeDefaults {
+                db: args.db.clone(),
+                provider: args.provider.clone(),
+                model_dir: args.model_dir.clone(),
+                model: args.model.clone(),
+                base_url: args.base_url.clone(),
+                dim: args.dim,
+                batch_size: args.batch_size,
+            };
+            run_serve_stdio(defaults)?;
+            Ok(None)
         }
         other => Err(EmbedError::InvalidInput(format!(
             "Unknown subcommand '{other}'. Run `paperforge-embed --help`."

@@ -35,6 +35,101 @@ pub fn resolve_models_dir() -> PathBuf {
     PathBuf::from(".paperforge").join("models")
 }
 
+/// Returns `true` if `path` contains Model2Vec artifacts directly.
+pub fn has_model2vec_artifacts(path: &Path) -> bool {
+    path.is_dir()
+        && (path.join(PFM2V_FILENAME).is_file()
+            || path.join(JSON_TABLE_FILENAME).is_file()
+            || (path.join(TOKENIZER_FILENAME).is_file()
+                && (path.join(FP16_MATRIX_FILENAME).is_file()
+                    || path.join(SAFETENSORS_FILENAME).is_file())))
+}
+
+/// Returns `true` if `path` contains local ONNX model artifacts directly.
+pub fn has_onnx_artifacts(path: &Path) -> bool {
+    path.is_dir()
+        && path.join("model_int8.onnx").is_file()
+        && path.join(TOKENIZER_FILENAME).is_file()
+}
+
+/// Returns `true` if `path` looks like a leaf model directory rather than a parent cache root.
+pub fn is_model_leaf_dir(path: &Path) -> bool {
+    path.is_dir()
+        && [
+            PFM2V_FILENAME,
+            JSON_TABLE_FILENAME,
+            SAFETENSORS_FILENAME,
+            FP16_MATRIX_FILENAME,
+            TOKENIZER_FILENAME,
+            "config.json",
+            "model_int8.onnx",
+        ]
+        .iter()
+        .any(|name| path.join(name).is_file())
+}
+
+/// Resolve a caller-supplied `--model-dir` (leaf model dir, parent cache root, or direct file)
+/// into the parent cache root directory for discovery/reporting.
+pub fn resolve_models_root(model_dir: Option<&Path>) -> PathBuf {
+    let Some(p) = model_dir else {
+        return resolve_models_dir();
+    };
+    if p.is_file() {
+        let parent = p.parent().unwrap_or(p);
+        if is_model_leaf_dir(parent) {
+            return parent
+                .parent()
+                .filter(|par| !par.as_os_str().is_empty())
+                .unwrap_or(parent)
+                .to_path_buf();
+        }
+        return parent.to_path_buf();
+    }
+    if is_model_leaf_dir(p) {
+        return p
+            .parent()
+            .filter(|par| !par.as_os_str().is_empty())
+            .unwrap_or(p)
+            .to_path_buf();
+    }
+    p.to_path_buf()
+}
+
+/// Resolve a caller-supplied `--model-dir` (accepts BOTH a leaf model directory containing model
+/// artifacts AND a parent cache root containing `<model_name>/` or `potion-multilingual-128M/`),
+/// or a direct `.pfm2v`/`.json` file path.
+pub fn resolve_model_leaf_dir(model_dir: Option<&Path>, model_name: Option<&str>) -> PathBuf {
+    let requested = model_name.map(str::trim).filter(|s| !s.is_empty());
+
+    let resolve_from_path = |p: &Path| -> PathBuf {
+        if p.is_file() || is_model_leaf_dir(p) {
+            return p.to_path_buf();
+        }
+        if let Some(name) = requested {
+            let candidate = p.join(name);
+            if candidate.is_dir() {
+                return candidate;
+            }
+        }
+        let default_candidate = p.join(LOCAL_FAST_MODEL_ID);
+        if default_candidate.is_dir() {
+            return default_candidate;
+        }
+        p.join(requested.unwrap_or(LOCAL_FAST_MODEL_ID))
+    };
+
+    if let Some(p) = model_dir {
+        return resolve_from_path(p);
+    }
+    if let Ok(env_dir) = std::env::var("PAPERFORGE_FAST_EMBED_DIR") {
+        let trimmed = env_dir.trim();
+        if !trimmed.is_empty() {
+            return resolve_from_path(Path::new(trimmed));
+        }
+    }
+    resolve_from_path(&resolve_models_dir())
+}
+
 /// Streaming SHA-256 checksum (constant 64 KiB RAM buffer regardless of model size).
 pub fn sha256_file(path: &Path) -> std::io::Result<String> {
     let f = File::open(path)?;
@@ -154,8 +249,46 @@ fn inspect_file(path: &Path, compute_hash: bool) -> ModelFileStatus {
 }
 
 /// Enumerate builtin, local cached, and configured model profiles.
+///
+/// Accepts either a parent cache root directory or a leaf model directory.
 pub fn list_model_profiles(models_dir: &Path, compute_hash: bool) -> Vec<ModelProfile> {
+    list_model_profiles_inner(models_dir, true, compute_hash)
+}
+
+/// Enumerate model profiles for an optional explicit `--model-dir` CLI flag.
+/// When an explicit `--model-dir` is supplied, it takes precedence over `PAPERFORGE_FAST_EMBED_DIR`.
+pub fn list_model_profiles_for(
+    explicit_model_dir: Option<&Path>,
+    compute_hash: bool,
+) -> (PathBuf, Vec<ModelProfile>) {
+    match explicit_model_dir {
+        Some(p) => {
+            let root = resolve_models_root(Some(p));
+            let profiles = list_model_profiles_inner(p, false, compute_hash);
+            (root, profiles)
+        }
+        None => {
+            let root = resolve_models_dir();
+            let profiles = list_model_profiles_inner(&root, true, compute_hash);
+            (root, profiles)
+        }
+    }
+}
+
+fn list_model_profiles_inner(
+    models_dir: &Path,
+    allow_env_override: bool,
+    compute_hash: bool,
+) -> Vec<ModelProfile> {
     let mut profiles = Vec::new();
+    let leaf_input = if models_dir.is_file() {
+        models_dir.parent().filter(|p| is_model_leaf_dir(p))
+    } else if is_model_leaf_dir(models_dir) {
+        Some(models_dir)
+    } else {
+        None
+    };
+    let models_root = resolve_models_root(Some(models_dir));
 
     // 1. Builtin zero-download deterministic hash provider
     profiles.push(ModelProfile {
@@ -170,12 +303,27 @@ pub fn list_model_profiles(models_dir: &Path, compute_hash: bool) -> Vec<ModelPr
         files: Vec::new(),
     });
 
-    // 2. Local Model2Vec (`potion-multilingual-128M`)
-    let fast_dir = std::env::var("PAPERFORGE_FAST_EMBED_DIR")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| models_dir.join(LOCAL_FAST_MODEL_ID));
+    // 2. Local Model2Vec (`potion-multilingual-128M` or directly provided leaf dir)
+    let fast_dir = if let Some(leaf) = leaf_input.filter(|p| has_model2vec_artifacts(p)) {
+        leaf.to_path_buf()
+    } else if allow_env_override {
+        std::env::var("PAPERFORGE_FAST_EMBED_DIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| resolve_model_leaf_dir(Some(Path::new(&s)), Some(LOCAL_FAST_MODEL_ID)))
+            .unwrap_or_else(|| models_root.join(LOCAL_FAST_MODEL_ID))
+    } else {
+        models_root.join(LOCAL_FAST_MODEL_ID)
+    };
+    let fast_model_id = if leaf_input.is_some_and(has_model2vec_artifacts) {
+        fast_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(LOCAL_FAST_MODEL_ID)
+            .to_string()
+    } else {
+        LOCAL_FAST_MODEL_ID.to_string()
+    };
     let mut fast_files = Vec::new();
     for fname in [
         PFM2V_FILENAME,
@@ -189,13 +337,9 @@ pub fn list_model_profiles(models_dir: &Path, compute_hash: bool) -> Vec<ModelPr
             fast_files.push(inspect_file(&p, compute_hash && p.is_file()));
         }
     }
-    let has_matrix = fast_dir.join(PFM2V_FILENAME).is_file()
-        || fast_dir.join(JSON_TABLE_FILENAME).is_file()
-        || (fast_dir.join(TOKENIZER_FILENAME).is_file()
-            && (fast_dir.join(FP16_MATRIX_FILENAME).is_file()
-                || fast_dir.join(SAFETENSORS_FILENAME).is_file()));
+    let has_matrix = has_model2vec_artifacts(&fast_dir);
     profiles.push(ModelProfile {
-        model_id: LOCAL_FAST_MODEL_ID.to_string(),
+        model_id: fast_model_id,
         provider: "model2vec".to_string(),
         kind: "local".to_string(),
         dimension: Some(LOCAL_FAST_DIM),
@@ -207,7 +351,11 @@ pub fn list_model_profiles(models_dir: &Path, compute_hash: bool) -> Vec<ModelPr
     });
 
     // 3. Optional GTE ONNX local model (discovered for future `onnx` feature)
-    let gte_dir = models_dir.join(LOCAL_ONNX_MODEL_ID);
+    let gte_dir = if let Some(leaf) = leaf_input.filter(|p| has_onnx_artifacts(p)) {
+        leaf.to_path_buf()
+    } else {
+        models_root.join(LOCAL_ONNX_MODEL_ID)
+    };
     let gte_files = vec![
         inspect_file(&gte_dir.join("model_int8.onnx"), compute_hash),
         inspect_file(&gte_dir.join(TOKENIZER_FILENAME), compute_hash),
@@ -309,12 +457,23 @@ fn detect_simd_features() -> Vec<String> {
 }
 
 pub fn run_doctor(models_dir: &Path) -> DoctorReport {
-    let (sqlite_version, fts5_available) = probe_fts5();
+    let models_root = resolve_models_root(Some(models_dir));
     let profiles = list_model_profiles(models_dir, false);
-    let m2v_ready = profiles
-        .iter()
-        .find(|p| p.provider == "model2vec")
-        .is_some_and(|p| p.ready);
+    build_doctor_report(&models_root, &profiles)
+}
+
+pub fn run_doctor_for(explicit_model_dir: Option<&Path>) -> DoctorReport {
+    let (models_root, profiles) = list_model_profiles_for(explicit_model_dir, false);
+    build_doctor_report(&models_root, &profiles)
+}
+
+fn build_doctor_report(models_root: &Path, profiles: &[ModelProfile]) -> DoctorReport {
+    let (sqlite_version, fts5_available) = probe_fts5();
+    let m2v_profile = profiles.iter().find(|p| p.provider == "model2vec");
+    let m2v_ready = m2v_profile.is_some_and(|p| p.ready);
+    let m2v_model = m2v_profile
+        .map(|p| p.model_id.as_str())
+        .unwrap_or(LOCAL_FAST_MODEL_ID);
     let openai_ready = profiles
         .iter()
         .find(|p| p.provider == "openai")
@@ -326,8 +485,8 @@ pub fn run_doctor(models_dir: &Path) -> DoctorReport {
     DoctorReport {
         sqlite_version,
         fts5_available,
-        models_dir: models_dir.to_string_lossy().to_string(),
-        models_dir_exists: models_dir.is_dir(),
+        models_dir: models_root.to_string_lossy().to_string(),
+        models_dir_exists: models_root.is_dir(),
         cpu_threads,
         os: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
@@ -335,7 +494,7 @@ pub fn run_doctor(models_dir: &Path) -> DoctorReport {
         simd_features: detect_simd_features(),
         providers: serde_json::json!({
             "hash": { "available": true, "default_dim": 256 },
-            "model2vec": { "available": m2v_ready, "default_model": LOCAL_FAST_MODEL_ID },
+            "model2vec": { "available": m2v_ready, "default_model": m2v_model },
             "openai": { "available": openai_ready, "api_key_env": API_KEY_ENV },
             "onnx": { "available": cfg!(feature = "onnx"), "feature_flag": "onnx" }
         }),

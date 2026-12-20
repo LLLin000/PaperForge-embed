@@ -7,11 +7,16 @@ pub mod protocol;
 pub mod providers;
 pub mod query_rewrite;
 pub mod reranker;
+pub mod serve;
 pub mod store;
 pub mod units;
 
 pub use error::{EmbedError, EmbedResult};
-pub use models::{list_model_profiles, resolve_models_dir, run_doctor, DoctorReport, ModelProfile};
+pub use models::{
+    is_model_leaf_dir, list_model_profiles, list_model_profiles_for, resolve_model_leaf_dir,
+    resolve_models_dir, resolve_models_root, run_doctor, run_doctor_for, DoctorReport,
+    ModelProfile,
+};
 pub use protocol::{
     Artifact, ErrorInfo, ProgressEmitter, RunResult, ToolCapability, PROTOCOL_VERSION,
 };

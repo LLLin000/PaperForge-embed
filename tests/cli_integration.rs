@@ -509,3 +509,248 @@ fn optional_full_union_semantic_hit_retained_on_bm25_miss() {
     assert!(!u2.channels.contains(&"bm25".to_string()));
     assert!(prov.dimension() == 64);
 }
+
+#[test]
+fn unified_model_dir_accepts_parent_and_leaf_across_subcommands() {
+    let dir = temp_dir("model_dir_unified");
+    let leaf = dir.join("potion-multilingual-128M");
+    let vocab = vec![
+        ("acl".to_string(), vec![0.95, 0.3, 0.0, 0.0]),
+        ("knee".to_string(), vec![0.90, 0.4, 0.0, 0.0]),
+        ("oncology".to_string(), vec![0.0, 0.0, 1.0, 0.0]),
+    ];
+    Model2VecProvider::write_pfm2v(&leaf.join("model.pfm2v"), &vocab, true).unwrap();
+
+    // Also test a custom-named leaf directory directly
+    let custom_leaf = dir.join("custom-m2v-leaf");
+    Model2VecProvider::write_pfm2v(&custom_leaf.join("model.pfm2v"), &vocab, true).unwrap();
+
+    for (label, target) in [
+        ("parent", dir.as_path()),
+        ("leaf", leaf.as_path()),
+        ("custom_leaf", custom_leaf.as_path()),
+    ] {
+        let doc = Command::new(bin_path())
+            .args(["doctor", "--model-dir", target.to_str().unwrap(), "--json"])
+            .output()
+            .unwrap();
+        assert!(doc.status.success(), "{label} doctor failed");
+        let dj: Value = serde_json::from_slice(&doc.stdout).unwrap();
+        assert_eq!(
+            dj["metadata"]["providers"]["model2vec"]["available"], true,
+            "{label} doctor should report model2vec available"
+        );
+
+        let mod_out = Command::new(bin_path())
+            .args([
+                "models",
+                "--model-dir",
+                target.to_str().unwrap(),
+                "--no-hash",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(mod_out.status.success(), "{label} models failed");
+        let mj: Value = serde_json::from_slice(&mod_out.stdout).unwrap();
+        let m2v = mj["metadata"]["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["provider"] == "model2vec")
+            .unwrap();
+        assert_eq!(m2v["ready"], true, "{label} models should report ready");
+    }
+
+    // Index with parent dir, search with leaf dir (and vice versa)
+    let input = dir.join("u.jsonl");
+    std::fs::write(
+        &input,
+        concat!(
+            r#"{"doc_id":"d_ortho","unit_id":"u1","kind":"body","section_path":"S","text":"acl knee"}"#,
+            "\n",
+            r#"{"doc_id":"d_onc","unit_id":"u2","kind":"body","section_path":"S","text":"oncology"}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+    let db = dir.join("u.db");
+    let idx = Command::new(bin_path())
+        .args([
+            "index",
+            input.to_str().unwrap(),
+            "--db",
+            db.to_str().unwrap(),
+            "--provider",
+            "model2vec",
+            "--model-dir",
+            dir.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        idx.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&idx.stderr)
+    );
+
+    let sr_leaf = Command::new(bin_path())
+        .args([
+            "search",
+            "knee",
+            "--db",
+            db.to_str().unwrap(),
+            "--provider",
+            "model2vec",
+            "--model-dir",
+            leaf.to_str().unwrap(),
+            "--mode",
+            "hybrid",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(sr_leaf.status.success());
+    let sj1: Value = serde_json::from_slice(&sr_leaf.stdout).unwrap();
+    assert_eq!(sj1["metadata"]["hits"][0]["doc_id"], "d_ortho");
+
+    let sr_parent = Command::new(bin_path())
+        .args([
+            "search",
+            "knee",
+            "--db",
+            db.to_str().unwrap(),
+            "--provider",
+            "model2vec",
+            "--model-dir",
+            dir.to_str().unwrap(),
+            "--mode",
+            "hybrid",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(sr_parent.status.success());
+    let sj2: Value = serde_json::from_slice(&sr_parent.stdout).unwrap();
+    assert_eq!(sj2["metadata"]["hits"][0]["doc_id"], "d_ortho");
+
+    // Parent dir + explicit --model <name> resolves to <parent>/<name>
+    let sr_named = Command::new(bin_path())
+        .args([
+            "search",
+            "knee",
+            "--db",
+            db.to_str().unwrap(),
+            "--provider",
+            "model2vec",
+            "--model-dir",
+            dir.to_str().unwrap(),
+            "--model",
+            "custom-m2v-leaf",
+            "--mode",
+            "vector",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        sr_named.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&sr_named.stderr)
+    );
+    let sj3: Value = serde_json::from_slice(&sr_named.stdout).unwrap();
+    assert_eq!(sj3["metadata"]["hits"][0]["doc_id"], "d_ortho");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn serve_stdio_warm_roundtrip() {
+    let dir = temp_dir("serve_stdio");
+    let leaf = dir.join("potion-multilingual-128M");
+    let vocab = vec![
+        ("acl".to_string(), vec![0.95, 0.3, 0.0, 0.0]),
+        ("knee".to_string(), vec![0.90, 0.4, 0.0, 0.0]),
+        ("ligament".to_string(), vec![0.92, 0.35, 0.0, 0.0]),
+        ("oncology".to_string(), vec![0.0, 0.0, 1.0, 0.0]),
+    ];
+    Model2VecProvider::write_pfm2v(&leaf.join("model.pfm2v"), &vocab, true).unwrap();
+    let db = dir.join("warm.db");
+
+    let mut child = Command::new(bin_path())
+        .args([
+            "serve",
+            "--stdio",
+            "--db",
+            db.to_str().unwrap(),
+            "--provider",
+            "model2vec",
+            "--model-dir",
+            dir.to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        let reqs = [
+            serde_json::json!({"id": "p1", "op": "ping"}).to_string(),
+            serde_json::json!({"id": "d1", "op": "doctor"}).to_string(),
+            serde_json::json!({
+                "id": "i1",
+                "op": "index",
+                "units": [
+                    {"doc_id": "d_ortho", "unit_id": "u1", "kind": "body", "section_path": "Results", "text": "acl knee ligament"},
+                    {"doc_id": "d_ortho2", "unit_id": "u2", "kind": "body", "section_path": "Methods", "text": "knee ligament"},
+                    {"doc_id": "d_onc", "unit_id": "u3", "kind": "body", "section_path": "Results", "text": "oncology"}
+                ]
+            }).to_string(),
+            "not valid json".to_string(),
+            serde_json::json!({"id": "s1", "op": "search", "query": "knee", "mode": "hybrid", "limit": 3}).to_string(),
+            serde_json::json!({"id": "r1", "op": "relations", "doc_id": "d_ortho", "limit": 2}).to_string(),
+            serde_json::json!({"id": "q1", "op": "shutdown"}).to_string(),
+        ];
+        for line in reqs {
+            writeln!(stdin, "{line}").unwrap();
+        }
+        stdin.flush().unwrap();
+    }
+
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let lines: Vec<Value> = stdout
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("valid NDJSON line"))
+        .collect();
+    assert_eq!(lines.len(), 7);
+    assert_eq!(lines[0]["id"], "p1");
+    assert_eq!(lines[0]["metadata"]["pong"], true);
+    assert_eq!(lines[0]["metadata"]["warm_providers"], 1);
+    assert_eq!(lines[1]["id"], "d1");
+    assert_eq!(
+        lines[1]["metadata"]["providers"]["model2vec"]["available"],
+        true
+    );
+    assert_eq!(lines[2]["id"], "i1");
+    assert_eq!(lines[2]["metadata"]["units_inserted"], 3);
+    assert_eq!(lines[3]["status"], "failed");
+    assert_eq!(lines[4]["id"], "s1");
+    assert_eq!(lines[4]["status"], "succeeded");
+    assert_eq!(lines[4]["metadata"]["hits"][0]["doc_id"], "d_ortho2");
+    assert_eq!(lines[4]["metadata"]["hits"][1]["doc_id"], "d_ortho");
+    assert_eq!(lines[5]["id"], "r1");
+    assert_eq!(lines[5]["metadata"]["relations"][0]["doc_id"], "d_ortho2");
+    assert_eq!(lines[6]["id"], "q1");
+    assert_eq!(lines[6]["metadata"]["shutdown"], true);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
