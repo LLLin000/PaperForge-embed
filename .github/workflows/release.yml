@@ -1,0 +1,227 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.2.0; defaults to v<Cargo.toml version>)"
+        required: false
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify-version:
+    name: Verify tag matches Cargo.toml
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.check.outputs.tag }}
+      version: ${{ steps.check.outputs.version }}
+      prerelease: ${{ steps.check.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check tag and package version
+        id: check
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          import re
+          import tomllib
+          from pathlib import Path
+
+          cargo = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))
+          version = cargo["package"]["version"]
+
+          input_tag = os.environ.get("INPUT_TAG", "").strip()
+          ref_name = os.environ.get("REF_NAME", "").strip()
+          ref_type = os.environ.get("REF_TYPE", "").strip()
+          if input_tag:
+              tag = input_tag
+          elif ref_type == "tag":
+              tag = ref_name
+          else:
+              tag = f"v{version}"
+
+          if not re.fullmatch(r"v\d+\.\d+\.\d+(?:-(?:alpha|beta|rc)\.\d+)?", tag):
+              raise SystemExit(
+                  f"::error::Unsupported release tag '{tag}'; expected vN.N.N or vN.N.N-{{alpha|beta|rc}}.N"
+              )
+
+          expected_tag = f"v{version}"
+          if tag != expected_tag:
+              raise SystemExit(
+                  f"::error::Tag '{tag}' does not match Cargo.toml package version '{version}' (expected '{expected_tag}')"
+              )
+
+          prerelease = "true" if "-" in version else "false"
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"tag={tag}\n")
+              out.write(f"version={version}\n")
+              out.write(f"prerelease={prerelease}\n")
+          print(f"Verified release tag={tag} version={version} prerelease={prerelease}")
+          PY
+
+  build:
+    name: build (${{ matrix.target }})
+    needs: verify-version
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            asset: paperforge-embed-x86_64-unknown-linux-musl
+            bin: paperforge-embed
+          - os: ubuntu-latest
+            target: aarch64-unknown-linux-musl
+            asset: paperforge-embed-aarch64-unknown-linux-musl
+            bin: paperforge-embed
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            asset: paperforge-embed-aarch64-apple-darwin
+            bin: paperforge-embed
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            asset: paperforge-embed-x86_64-apple-darwin
+            bin: paperforge-embed
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            asset: paperforge-embed-x86_64-pc-windows-msvc.exe
+            bin: paperforge-embed.exe
+          - os: windows-latest
+            target: aarch64-pc-windows-msvc
+            asset: paperforge-embed-aarch64-pc-windows-msvc.exe
+            bin: paperforge-embed.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (${{ matrix.target }})
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Install musl cross toolchain (Linux static binaries)
+        if: runner.os == 'Linux'
+        run: |
+          if [ "${{ matrix.target }}" = "aarch64-unknown-linux-musl" ]; then
+            python3 -m pip install --quiet --break-system-packages "ziglang==0.17.1" "cargo-zigbuild==0.24.1" || python3 -m pip install --quiet "ziglang==0.17.1" "cargo-zigbuild==0.24.1"
+          else
+            sudo apt-get update
+            sudo apt-get install -y musl-tools
+          fi
+
+      - name: Build release binary (${{ matrix.target }})
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.local/bin:$PATH"
+          if [ "${{ matrix.target }}" = "aarch64-unknown-linux-musl" ]; then
+            cargo zigbuild --release --locked --target ${{ matrix.target }}
+          else
+            cargo build --release --locked --target ${{ matrix.target }}
+          fi
+
+      - name: Ad-hoc codesign binary on macOS
+        if: runner.os == 'macOS'
+        run: codesign --force --sign - "target/${{ matrix.target }}/release/${{ matrix.bin }}"
+
+      - name: Smoke test native binary (--version + doctor --json)
+        if: >-
+          matrix.target == 'x86_64-unknown-linux-musl' ||
+          matrix.target == 'aarch64-apple-darwin' ||
+          matrix.target == 'x86_64-pc-windows-msvc'
+        shell: bash
+        env:
+          EXPECTED_VERSION: ${{ needs.verify-version.outputs.version }}
+        run: |
+          set -euo pipefail
+          BIN="target/${{ matrix.target }}/release/${{ matrix.bin }}"
+          VER="$("$BIN" --version | tr -d '\r')"
+          echo "version output: $VER"
+          if [ "$VER" != "paperforge-embed ${EXPECTED_VERSION}" ]; then
+            echo "::error::Expected 'paperforge-embed ${EXPECTED_VERSION}', got '${VER}'"
+            exit 1
+          fi
+          DOC="$("$BIN" doctor --json | tr -d '\r')"
+          echo "doctor output: $DOC"
+          echo "$DOC" | grep -q '"status":"succeeded"'
+          echo "$DOC" | grep -q '"fts5_available":true'
+
+      - name: Stage release binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${{ matrix.asset }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: paperforge-embed-${{ matrix.target }}
+          path: dist/${{ matrix.asset }}
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [verify-version, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: paperforge-embed-*
+          path: dist
+          merge-multiple: true
+
+      - name: Verify staged binaries and generate SHA-256 checksums
+        run: |
+          set -euo pipefail
+          cd dist
+          EXPECTED=(
+            paperforge-embed-x86_64-unknown-linux-musl
+            paperforge-embed-aarch64-unknown-linux-musl
+            paperforge-embed-aarch64-apple-darwin
+            paperforge-embed-x86_64-apple-darwin
+            paperforge-embed-x86_64-pc-windows-msvc.exe
+            paperforge-embed-aarch64-pc-windows-msvc.exe
+          )
+          for f in "${EXPECTED[@]}"; do
+            test -s "$f" || { echo "::error::Missing or empty binary: $f"; exit 1; }
+          done
+          sha256sum "${EXPECTED[@]}" > checksums.txt
+          sha256sum -c checksums.txt
+          cat checksums.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.verify-version.outputs.tag }}
+          name: ${{ needs.verify-version.outputs.tag }}
+          prerelease: ${{ needs.verify-version.outputs.prerelease }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            dist/paperforge-embed-*
+            dist/checksums.txt
